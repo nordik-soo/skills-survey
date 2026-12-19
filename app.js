@@ -17,6 +17,8 @@
   let source = null;       // community/source tag from a QR link (?src=), e.g. "school-board"
   let motiv = null;        // motivation-card experiment state for the current question (HP2 arm)
   let inviteCompleted = false; // this invite link already has a completed response
+  let surveyIsClosed = false;  // survey past its cutoff (SURVEY_CLOSES_AT); set from /api/status
+  let hasRouted = false;       // route() has rendered at least once (boot must not re-render a fresh card)
   const INVITE_KEY = "sault_invite_token";
   const SOURCE_KEY = "sault_survey_source";
   let ratingStep = 0;      // current skill index within a rating question (one-at-a-time)
@@ -502,10 +504,22 @@ ${infoCardBody(cards.consent)}
 
   // ── routing ────────────────────────────────────────────────
   function route() {
+    hasRouted = true;
     const h = (location.hash || "#/").replace(/^#/, "");
     document.body.dataset.route = h.startsWith("/survey") ? "survey" : h.startsWith("/admin") ? "admin" : "home";
     if (!h.startsWith("/admin")) document.querySelector(".admin-header-actions")?.remove();
     document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+    // Survey closed (past cutoff): every public screen — including the homepage
+    // the QR links point at — shows the "concluded" notice. Admin stays reachable.
+    if (surveyIsClosed && !h.startsWith("/admin")) {
+      document.body.dataset.route = "survey";
+      syncLangPicker(null);
+      finalizeMotivation("abandon");
+      $("#view-survey").classList.add("active");
+      renderSurvey();
+      window.scrollTo(0, 0);
+      return;
+    }
     // Only renderSurvey decides to hide the language card; every other screen
     // (home, admin, and the question it is hidden on once we leave it) shows it.
     // Leaving the survey (to home or admin): finalize the motivation card so a
@@ -611,6 +625,7 @@ ${infoCardBody(cards.consent)}
   }
 
   function startSurvey() {
+    if (surveyIsClosed) { go("#/survey"); return; }  // renders the "concluded" notice
     if (inviteCompleted) { go("#/survey"); return; } // renders the "already completed" notice
     // Already have an in-progress response in this browser → continue where they left
     // off (keep answers + position, and don't create another "started" row).
@@ -622,7 +637,10 @@ ${infoCardBody(cards.consent)}
       body: JSON.stringify({ variant: homeVariant, token: inviteToken, source: source, language: lang }),
     })
       .then((r) => r.json())
-      .then((d) => { if (d && d.id) { respondentId = d.id; saveDraft(); } })
+      .then((d) => {
+        if (d && d.closed) { surveyIsClosed = true; route(); return; } // crossed the cutoff
+        if (d && d.id) { respondentId = d.id; saveDraft(); }
+      })
       .catch(() => {});
   }
 
@@ -1079,6 +1097,9 @@ ${infoCardBody(cards.consent)}
     stopSpeak(); // don't keep reading the previous question aloud
     refreshScrollEdges(); // drop the watcher of the region this render replaces
     syncLangPicker(null); // every screen below keeps the header's language card
+
+    // the survey has closed (past its cutoff): show the concluded notice only
+    if (surveyIsClosed) { root.appendChild(surveyConcludedState()); return; }
 
     // a personal-invite link that's already been completed cannot be retaken
     if (inviteCompleted) { root.appendChild(inviteCompletedState()); return; }
@@ -1735,6 +1756,15 @@ ${infoCardBody(cards.consent)}
   }
 
 
+  // Shown on every public screen once the survey has passed its cutoff.
+  function surveyConcludedState() {
+    const c = el("div", "state-card card");
+    c.innerHTML = `
+      <h2>${esc(S("Thank you for your interest."))}</h2>
+      <p>${esc(S("The survey has successfully concluded and we are no longer accepting responses."))}</p>`;
+    return c;
+  }
+
   function inviteCompletedState() {
     const c = el("div", "state-card card");
     c.innerHTML = `
@@ -1773,10 +1803,12 @@ ${infoCardBody(cards.consent)}
         // — a second tab, a duplicated request, or a retry whose first attempt had
         // in fact landed. The answers are already stored, so this is not a failure.
         if (r.status === 409) return { alreadySubmitted: true };
+        if (r.status === 403) { surveyIsClosed = true; route(); return { closed: true }; } // crossed the cutoff
         if (!r.ok) throw new Error("save_failed");
         return r.json();
       })
       .then((j) => {
+        if (j && j.closed) return; // route() already showed the concluded notice
         const already = !!(j && j.alreadySubmitted);
         sRemove(SS_DRAFT);
         // lock the personal link so it can't be retaken
@@ -2353,6 +2385,20 @@ ${infoCardBody(cards.consent)}
     await captureInvite();
     document.querySelectorAll("[data-start-survey]").forEach((n) => n.onclick = startSurvey);
     document.querySelectorAll("[data-go]").forEach((n) => n.onclick = () => go(n.getAttribute("data-go")));
-    route();
+    // Learn whether the survey has closed (past SURVEY_CLOSES_AT) before first
+    // paint, so the "concluded" notice shows immediately. Capped at 2.5s and
+    // fail-open: if the status call is slow or down, the survey stays usable
+    // (the API still gates every start/submit, so nothing can be written late).
+    try {
+      const s = await Promise.race([
+        fetch("/api/status").then((r) => r.json()),
+        new Promise((resolve) => setTimeout(() => resolve(null), 2500)),
+      ]);
+      if (s && s.closed) surveyIsClosed = true;
+    } catch (_) {}
+    // If something already rendered (a hashchange during the status wait, or a
+    // submission that just finished), only re-route when the survey turned out to
+    // be closed — otherwise a late boot route would replace the confirmation card.
+    if (surveyIsClosed || !hasRouted) route();
   });
 })();

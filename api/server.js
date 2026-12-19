@@ -24,6 +24,22 @@ const pool = new Pool({
 
 const PUBLIC_DIR = process.env.PUBLIC_DIR || path.join(__dirname, "public");
 
+// ── survey cutoff ───────────────────────────────────────────────────────────
+// Once this instant passes the survey is CLOSED: no new starts, submissions,
+// partial saves or timings. Set SURVEY_CLOSES_AT to an ISO-8601 timestamp WITH
+// an explicit offset, e.g. "2026-12-20T12:00:00-05:00" (noon Eastern), so it
+// fires at the intended wall-clock hour no matter the server's timezone. Leave
+// it unset/empty to keep the survey open. The check uses server time, so a
+// device clock cannot bypass it and a cached page is still gated by the API.
+const SURVEY_CLOSES_AT = (() => {
+  const raw = (process.env.SURVEY_CLOSES_AT || "").trim();
+  if (!raw) return null;
+  const t = Date.parse(raw);
+  if (Number.isNaN(t)) { console.error("SURVEY_CLOSES_AT is not a valid date, ignoring:", raw); return null; }
+  return t;
+})();
+const isSurveyClosed = () => SURVEY_CLOSES_AT != null && Date.now() >= SURVEY_CLOSES_AT;
+
 // ── auth (server-validated passcode → signed httpOnly session cookie) ───────
 const ADMIN_PASSCODE = process.env.ADMIN_PASSCODE || "";               // super admin (full dashboard)
 const INVITE_ADMIN_PASSCODE = process.env.INVITE_ADMIN_PASSCODE || ""; // invite-only admin
@@ -143,6 +159,7 @@ app.post("/api/home-view", async (req, res) => {
 });
 
 app.post("/api/start", async (req, res) => {
+  if (isSurveyClosed()) return res.status(403).json({ error: "closed", closed: true });
   try {
     const v = pickVariant(req.body && req.body.variant);
     const lang = langCode(req.body && req.body.language);
@@ -271,6 +288,7 @@ async function verifyTurnstile(token, ip) {
 }
 
 app.post("/api/submissions", async (req, res) => {
+  if (isSurveyClosed()) return res.status(403).json({ error: "closed", closed: true });
   const captchaOk = await verifyTurnstile(
     req.body && req.body.captcha_token,
     (req.headers["cf-connecting-ip"] || "").toString() || (req.socket && req.socket.remoteAddress) || ""
@@ -390,6 +408,7 @@ app.post("/api/submissions", async (req, res) => {
 //   • nothing is written before the first answer, after a declined consent or
 //     after an ineligible answer (see ./progress.js).
 app.post("/api/progress", async (req, res) => {
+  if (isSurveyClosed()) return res.status(403).json({ saved: false, reason: "closed", closed: true });
   const decision = progressDecision(req.body);
   if (!decision.save) {
     return res.status(decision.status).json({ saved: false, reason: decision.reason });
@@ -431,6 +450,7 @@ app.post("/api/progress", async (req, res) => {
 // left untouched, nothing written for an unknown respondent, and a save that
 // lands after Submit is refused so the submitted times are not overwritten.
 app.post("/api/timings", async (req, res) => {
+  if (isSurveyClosed()) return res.status(403).json({ saved: false, reason: "closed", closed: true });
   const b = req.body && typeof req.body === "object" ? req.body : {};
   if (!isUuid(b.respondent_id)) return res.status(400).json({ saved: false, reason: "bad_respondent" });
   const id = String(b.respondent_id).trim().toLowerCase();
@@ -843,6 +863,10 @@ app.get("/api/export.csv", requireSuperAdmin, async (_req, res) => {
 });
 
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
+
+// Public survey status — the front-end reads this on load to decide whether to
+// show the "survey has concluded" notice. `closesAt` is epoch-ms (or null).
+app.get("/api/status", (_req, res) => res.json({ closed: isSurveyClosed(), closesAt: SURVEY_CLOSES_AT }));
 
 // ── static front-end (same origin, no CORS needed) ──────────────────────────
 // No-store so respondents/admins always get the latest HTML/CSS/JS (no stale cache).
